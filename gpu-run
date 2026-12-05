@@ -38,12 +38,13 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 IMAGE = os.environ.get("GPU_RUN_IMAGE", "ghcr.io/enody-bot/openems-gpu:latest")
 TS_SECRET = os.environ.get("GPU_RUN_TS_SECRET", "TS_OAUTH")  # RunPod secret holding the OAuth client secret
-API = "https://rest.runpod.io/v1"
+API = "https://api.runpod.io/v2"  # REST v2; v1 (rest.runpod.io) no longer resolves (2026-12-05)
 NAME_PREFIX = "gpu-run-"
 # RunPod GPU type ids per --gpu name, tried in this order. "cheap" is ordered by cost per run and "fast" by
 # speed, from the 2026-10-22 openEMS benchmark (src/openems_bench in the workspace, not in this repo).
@@ -74,13 +75,17 @@ MODAL_CPU_S, MODAL_MEM_S = 0.0000131, 0.00000222   # $ per physical core and per
 MIN_CUDA = (12, 6)
 BOOT_TIMEOUT_S = 20 * 60  # image pull and tailnet join
 WATCHDOG_GRACE_MIN = 10   # the pod's own watchdog fires this long after --max-min
-# RunPod's wordings for "out of stock": "no instances currently available", "no longer any instances available", and
-# (HTTP 500) "This machine does not have the resources to deploy your pod. Please try a different machine"
-NO_STOCK = re.compile(r"no (longer any )?instances|does not have the resources")
+# RunPod's wordings for "out of stock". v1: "no instances currently available", "no longer any instances available",
+# (HTTP 500) "This machine does not have the resources to deploy your pod. Please try a different machine". v2's
+# wording is not documented (2026-12): it is matched loosely and create_pod also marks its own "no stock" summary.
+NO_STOCK = re.compile(r"no (longer any )?instances|does not have the resources|no stock|capacity|insufficient|"
+                      r"unavailable|not available", re.I)
 
 
 class ApiError(Exception):
-    pass
+    def __init__(self, msg, status=None):
+        super().__init__(msg)
+        self.status = status
 
 
 _key = None
@@ -111,39 +116,58 @@ def api(method, path, body=None):
         with urllib.request.urlopen(req, timeout=60) as r:
             text = r.read().decode()
     except urllib.error.HTTPError as e:
-        raise ApiError(f"RunPod {method} {path}: HTTP {e.code} {e.read().decode(errors='replace')[:400]}") from None
+        raise ApiError(f"RunPod {method} {path}: HTTP {e.code} {e.read().decode(errors='replace')[:400]}",
+                       e.code) from None
     return json.loads(text) if text.strip() else None
 
 
 def list_pods():
-    pods = api("GET", "/pods?includeMachine=true") or []
-    return pods.get("pods", []) if isinstance(pods, dict) else pods
+    """Every pod on the account (v2 pages the list with a cursor)."""
+    pods, cursor = [], None
+    while True:
+        page = api("GET", "/pods" + (f"?cursor={urllib.parse.quote(cursor)}" if cursor else "")) or {}
+        pods += page.get("pods", [])
+        cursor = (page.get("pagination") or {}).get("nextCursor")
+        if not (page.get("pagination") or {}).get("hasNextPage") or not cursor:
+            return pods
 
 
 def gpu_name(pod):
-    m = pod.get("machine") or {}
-    return m.get("gpuDisplayName") or (pod.get("gpu") or {}).get("displayName") or m.get("gpuTypeId") or "?"
+    return (pod.get("gpu") or {}).get("id") or "?"
 
 
 def hourly_rate(pod):
-    return float(pod.get("adjustedCostPerHr") or pod.get("costPerHr") or 0)
+    return float(pod.get("cost") or 0)
+
+
+def pod_status(pod):
+    return pod.get("status") or ""
 
 
 def create_pod(name, gpu, max_min, disk, image):
-    return api("POST", "/pods", {
-        "name": name,
-        "imageName": image,
-        "cloudType": "SECURE",  # always; never the Community Cloud
-        "gpuTypeIds": GPUS.get(gpu, [gpu]),
-        "gpuTypePriority": "custom",
-        "gpuCount": 1,
-        "containerDiskInGb": disk,
-        "volumeInGb": 0,
-        "ports": [],
-        # RunPod fills in the secret when the pod starts; gpu-run never sees it
-        "env": {"TS_OAUTH": "{{ RUNPOD_SECRET_%s }}" % TS_SECRET,
-                "MAX_RUNTIME_MIN": str(max_min + WATCHDOG_GRACE_MIN)},
-    })
+    """Create a Secure Cloud pod on the first GPU type of the --gpu pool that RunPod can place. REST v2 takes one
+    GPU type per pod (v1 took a list), so the pool's order is walked here."""
+    errors = []
+    for gid in GPUS.get(gpu, [gpu]):
+        try:
+            return api("POST", "/pods", {
+                "name": name,
+                "image": image,
+                "cloud": "SECURE",  # always; never the Community Cloud
+                "gpu": {"id": gid, "count": 1},
+                "disk": disk,
+                "ports": [],
+                # RunPod fills in the secret when the pod starts; gpu-run never sees it
+                "env": {"TS_OAUTH": "{{ RUNPOD_SECRET_%s }}" % TS_SECRET,
+                        "MAX_RUNTIME_MIN": str(max_min + WATCHDOG_GRACE_MIN)},
+            })
+        except ApiError as e:
+            if e.status in (401, 403):  # a key problem, not this GPU type: stop here
+                raise
+            errors.append((e, f"{gid}: {e}"))
+    stock = all(NO_STOCK.search(str(e)) or (e.status or 0) >= 500 for e, _ in errors)
+    raise ApiError(("no stock: " if stock else "could not create a pod: ")
+                   + f"no GPU type of {gpu!r} was placed in Secure Cloud ({'; '.join(m for _, m in errors)})")
 
 
 def terminate(pod_id):
@@ -176,8 +200,8 @@ def wait_for_node(pod_id, host, deadline):
             return peer
         if time.time() - last >= 60:
             last = time.time()
-            state = api("GET", f"/pods/{pod_id}").get("desiredStatus")
-            if state in ("EXITED", "TERMINATED"):
+            state = pod_status(api("GET", f"/pods/{pod_id}"))
+            if state in ("EXITED", "TERMINATED", "ERROR"):
                 raise RuntimeError(f"pod {pod_id} is {state} before joining the tailnet")
             print(f"gpu-run: waiting for {host} ({int(last - t0)} s, pod {state})", flush=True)
         time.sleep(5)
@@ -285,7 +309,7 @@ def run_job_runpod(job, gpu, max_min, keep=False, disk=100, image=IMAGE, summary
     node = None
     try:
         peer = wait_for_node(pod_id, host, min(deadline, t_create + BOOT_TIMEOUT_S))
-        pod = api("GET", f"/pods/{pod_id}?includeMachine=true")
+        pod = api("GET", f"/pods/{pod_id}")
         summary.update(gpu_type=gpu_name(pod), boot_s=round(time.time() - t_create))
         with tempfile.TemporaryDirectory() as tmp:
             node = Node(peer, tmp)
@@ -578,7 +602,7 @@ def cmd_gpus(args):
 def cmd_list(args):
     pods = list_pods()
     for p in pods:
-        print(f"{p['id']:<16} {p.get('desiredStatus', ''):<11} {gpu_name(p):<26} "
+        print(f"{p['id']:<16} {pod_status(p):<11} {gpu_name(p):<26} "
               f"${hourly_rate(p):>5.2f}/h  {p.get('name', '')}")
     if not pods:
         print("gpu-run: no pods on the RunPod account")
@@ -593,7 +617,7 @@ def cmd_kill_all(args):
         print("gpu-run: no gpu-run pods or sandboxes")
         return
     for p in pods:
-        print(f"{p['id']:<16} {p.get('desiredStatus', ''):<11} {gpu_name(p):<26} {p.get('name', '')}")
+        print(f"{p['id']:<16} {pod_status(p):<11} {gpu_name(p):<26} {p.get('name', '')}")
     for sb in sandboxes:
         print(f"{sb.object_id:<28} Modal sandbox")
     if not args.yes and input(f"terminate these {len(pods) + len(sandboxes)}? [y/N] ").strip().lower() != "y":
